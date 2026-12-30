@@ -1,14 +1,22 @@
-import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
+import {
+  S3Client,
+  PutObjectCommand,
+  GetObjectCommand,
+  PutBucketCorsCommand,
+} from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import crypto from 'node:crypto';
 
 function getStorageConfig() {
-  // Supports generic S3-compatible providers (e.g. Backblaze B2) or Cloudflare R2
-  const endpoint =
+  let endpoint =
     process.env.S3_ENDPOINT ||
     (process.env.R2_ACCOUNT_ID
       ? `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`
       : '');
+  if (endpoint && !/^https?:\/\//i.test(endpoint)) {
+    endpoint = `https://${endpoint}`;
+  }
+
   const region = process.env.S3_REGION || 'auto';
   const accessKeyId = process.env.S3_ACCESS_KEY_ID || process.env.R2_ACCESS_KEY_ID || '';
   const secretAccessKey =
@@ -29,6 +37,7 @@ export function isR2Configured() {
 }
 
 let s3Client = null;
+let corsConfigured = false;
 
 function getClient() {
   if (!s3Client) {
@@ -36,6 +45,7 @@ function getClient() {
     s3Client = new S3Client({
       region: cfg.region,
       endpoint: cfg.endpoint,
+      forcePathStyle: Boolean(process.env.S3_ENDPOINT),
       credentials: {
         accessKeyId: cfg.accessKeyId,
         secretAccessKey: cfg.secretAccessKey,
@@ -43,6 +53,36 @@ function getClient() {
     });
   }
   return s3Client;
+}
+
+/**
+ * Ensures S3 CORS rules allow browser PUT/GET/HEAD uploads (needed for Backblaze B2,
+ * because B2's web UI radio buttons only set B2-native CORS, not S3 CORS).
+ */
+async function ensureBucketCors(client, bucketName) {
+  if (corsConfigured) return;
+  corsConfigured = true;
+  try {
+    await client.send(
+      new PutBucketCorsCommand({
+        Bucket: bucketName,
+        CORSConfiguration: {
+          CORSRules: [
+            {
+              AllowedHeaders: ['*'],
+              AllowedMethods: ['GET', 'PUT', 'HEAD'],
+              AllowedOrigins: ['*'],
+              ExposeHeaders: ['ETag'],
+              MaxAgeSeconds: 3600,
+            },
+          ],
+        },
+      })
+    );
+    console.log('[s3] Bucket CORS rules configured for S3 uploads.');
+  } catch (err) {
+    console.warn('[s3] Could not auto-set bucket CORS:', err.message);
+  }
 }
 
 /**
@@ -60,6 +100,8 @@ export async function createPresignedUpload({ filename, contentType, roomId }) {
   const key = `rooms/${roomId || 'general'}/${id}-${safeName}`;
 
   const client = getClient();
+  await ensureBucketCors(client, cfg.bucketName);
+
   const putCommand = new PutObjectCommand({
     Bucket: cfg.bucketName,
     Key: key,
