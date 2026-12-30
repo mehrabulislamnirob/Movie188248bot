@@ -2,7 +2,10 @@ import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
-  PutBucketCorsCommand,
+  CreateMultipartUploadCommand,
+  UploadPartCommand,
+  CompleteMultipartUploadCommand,
+  AbortMultipartUploadCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import crypto from 'node:crypto';
@@ -37,7 +40,6 @@ export function isR2Configured() {
 }
 
 let s3Client = null;
-let corsConfigured = false;
 
 function getClient() {
   if (!s3Client) {
@@ -55,72 +57,113 @@ function getClient() {
   return s3Client;
 }
 
-/**
- * Ensures S3 CORS rules allow browser PUT/GET/HEAD uploads (needed for Backblaze B2,
- * because B2's web UI radio buttons only set B2-native CORS, not S3 CORS).
- */
-async function ensureBucketCors(client, bucketName) {
-  if (corsConfigured) return;
-  corsConfigured = true;
-  try {
-    await client.send(
-      new PutBucketCorsCommand({
-        Bucket: bucketName,
-        CORSConfiguration: {
-          CORSRules: [
-            {
-              AllowedHeaders: ['*'],
-              AllowedMethods: ['GET', 'PUT', 'HEAD'],
-              AllowedOrigins: ['*'],
-              ExposeHeaders: ['ETag'],
-              MaxAgeSeconds: 3600,
-            },
-          ],
-        },
-      })
-    );
-    console.log('[s3] Bucket CORS rules configured for S3 uploads.');
-  } catch (err) {
-    console.warn('[s3] Could not auto-set bucket CORS:', err.message);
+function makeObjectKey(roomId, filename) {
+  const safeName = (filename || 'video.mp4').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const id = crypto.randomBytes(6).toString('hex');
+  return `rooms/${roomId || 'general'}/${id}-${safeName}`;
+}
+
+async function getStreamUrl(cfg, client, key) {
+  if (cfg.publicUrl) {
+    const basePublicUrl = cfg.publicUrl.replace(/\/+$/, '');
+    return `${basePublicUrl}/${key}`;
   }
+  const getCommand = new GetObjectCommand({
+    Bucket: cfg.bucketName,
+    Key: key,
+  });
+  return getSignedUrl(client, getCommand, { expiresIn: 86400 });
 }
 
 /**
- * Generates a presigned PUT URL for direct upload and a stream URL
- * (either public URL or a 24h presigned GET URL for Private buckets).
+ * Uploads a small file (<= 5 MB) directly through the server (same-origin, zero CORS).
  */
-export async function createPresignedUpload({ filename, contentType, roomId }) {
-  if (!isR2Configured()) {
-    throw new Error('Cloud storage is not configured on the server.');
-  }
-
+export async function uploadSmallObject({ filename, contentType, roomId, body }) {
+  if (!isR2Configured()) throw new Error('Cloud storage is not configured.');
   const cfg = getStorageConfig();
-  const safeName = (filename || 'video.mp4').replace(/[^a-zA-Z0-9._-]/g, '_');
-  const id = crypto.randomBytes(6).toString('hex');
-  const key = `rooms/${roomId || 'general'}/${id}-${safeName}`;
-
   const client = getClient();
-  await ensureBucketCors(client, cfg.bucketName);
+  const key = makeObjectKey(roomId, filename);
 
-  const putCommand = new PutObjectCommand({
-    Bucket: cfg.bucketName,
-    Key: key,
-    ContentType: contentType || 'video/mp4',
-  });
-
-  const uploadUrl = await getSignedUrl(client, putCommand, { expiresIn: 3600 });
-
-  let streamUrl;
-  if (cfg.publicUrl) {
-    const basePublicUrl = cfg.publicUrl.replace(/\/+$/, '');
-    streamUrl = `${basePublicUrl}/${key}`;
-  } else {
-    const getCommand = new GetObjectCommand({
+  await client.send(
+    new PutObjectCommand({
       Bucket: cfg.bucketName,
       Key: key,
-    });
-    streamUrl = await getSignedUrl(client, getCommand, { expiresIn: 86400 });
-  }
+      ContentType: contentType || 'video/mp4',
+      Body: body,
+    })
+  );
 
-  return { uploadUrl, streamUrl, key };
+  const streamUrl = await getStreamUrl(cfg, client, key);
+  return { key, streamUrl };
+}
+
+/**
+ * Starts a multipart upload for larger files (> 5 MB) so chunks stream safely through Render.
+ */
+export async function startMultipartUpload({ filename, contentType, roomId }) {
+  if (!isR2Configured()) throw new Error('Cloud storage is not configured.');
+  const cfg = getStorageConfig();
+  const client = getClient();
+  const key = makeObjectKey(roomId, filename);
+
+  const res = await client.send(
+    new CreateMultipartUploadCommand({
+      Bucket: cfg.bucketName,
+      Key: key,
+      ContentType: contentType || 'video/mp4',
+    })
+  );
+
+  return { key, uploadId: res.UploadId };
+}
+
+export async function uploadMultipartPart({ key, uploadId, partNumber, body }) {
+  if (!isR2Configured()) throw new Error('Cloud storage is not configured.');
+  const cfg = getStorageConfig();
+  const client = getClient();
+
+  const res = await client.send(
+    new UploadPartCommand({
+      Bucket: cfg.bucketName,
+      Key: key,
+      UploadId: uploadId,
+      PartNumber: partNumber,
+      Body: body,
+    })
+  );
+
+  return { ETag: res.ETag, PartNumber: partNumber };
+}
+
+export async function completeMultipartUpload({ key, uploadId, parts }) {
+  if (!isR2Configured()) throw new Error('Cloud storage is not configured.');
+  const cfg = getStorageConfig();
+  const client = getClient();
+
+  await client.send(
+    new CompleteMultipartUploadCommand({
+      Bucket: cfg.bucketName,
+      Key: key,
+      UploadId: uploadId,
+      MultipartUpload: { Parts: parts },
+    })
+  );
+
+  const streamUrl = await getStreamUrl(cfg, client, key);
+  return { key, streamUrl };
+}
+
+export async function abortMultipartUpload({ key, uploadId }) {
+  if (!isR2Configured()) return;
+  const cfg = getStorageConfig();
+  const client = getClient();
+  await client
+    .send(
+      new AbortMultipartUploadCommand({
+        Bucket: cfg.bucketName,
+        Key: key,
+        UploadId: uploadId,
+      })
+    )
+    .catch(() => {});
 }
