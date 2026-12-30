@@ -32,6 +32,12 @@
   const uploadProgressText = document.getElementById('uploadProgressText');
   const p2pFileInput = document.getElementById('p2pFileInput');
   const p2pStatus = document.getElementById('p2pStatus');
+  const btnVoiceToggle = document.getElementById('btnVoiceToggle');
+  const btnMicMute = document.getElementById('btnMicMute');
+  const voiceVolumeBar = document.getElementById('voiceVolumeBar');
+  const movieVolume = document.getElementById('movieVolume');
+  const voiceVolume = document.getElementById('voiceVolume');
+  const voiceAudio = document.getElementById('voiceAudio');
 
   // State
   let ws = null;
@@ -44,6 +50,10 @@
   let localStream = null;
   let iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
   const peerConnections = new Map(); // remotePeerId -> RTCPeerConnection
+  const voiceConnections = new Map(); // remotePeerId -> RTCPeerConnection
+  let voiceStream = null;
+  let voiceEnabled = false;
+  let micMuted = false;
 
   const userName =
     tg?.initDataUnsafe?.user?.first_name ||
@@ -146,11 +156,15 @@
           if (isP2PHost && localStream) {
             await createOfferForPeer(msg.peer.id);
           }
+          if (voiceEnabled && voiceStream) {
+            await createVoiceOffer(msg.peer.id);
+          }
           break;
 
         case 'peer-left':
           updatePeersUI(msg.peers);
           closePeerConnection(msg.peerId);
+          closeVoiceConnection(msg.peerId);
           showToast(`${msg.name} left`);
           if (msg.p2pHostId === null && currentMode === 'p2p' && !isP2PHost) {
             p2pStatus.textContent = 'P2P host disconnected.';
@@ -202,6 +216,30 @@
 
         case 'webrtc-ice':
           await handleIce(msg.senderId, msg.candidate);
+          break;
+
+        case 'voice-ready':
+          showToast(`${msg.senderName} joined voice`);
+          if (voiceEnabled && voiceStream) {
+            await createVoiceOffer(msg.senderId);
+          }
+          break;
+
+        case 'voice-offer':
+          await handleVoiceOffer(msg.senderId, msg.sdp);
+          break;
+
+        case 'voice-answer':
+          await handleVoiceAnswer(msg.senderId, msg.sdp);
+          break;
+
+        case 'voice-ice':
+          await handleVoiceIce(msg.senderId, msg.candidate);
+          break;
+
+        case 'voice-leave':
+          closeVoiceConnection(msg.senderId);
+          showToast(`${msg.senderName} left voice`);
           break;
 
         case 'reaction':
@@ -340,6 +378,36 @@
     showToast('Video URL shared with room');
   });
 
+  function uploadWithProgress(url, headers, body, onBytes) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', url);
+      for (const [k, v] of Object.entries(headers)) {
+        xhr.setRequestHeader(k, v);
+      }
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable && onBytes) onBytes(e.loaded);
+      };
+      xhr.onload = () => {
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || '{}');
+        } catch {}
+        if (xhr.status >= 200 && xhr.status < 300) {
+          resolve(data);
+        } else {
+          reject(new Error(data.error || `HTTP ${xhr.status}`));
+        }
+      };
+      xhr.onerror = () => reject(new Error('Network error during upload'));
+      xhr.send(body);
+    });
+  }
+
+  function formatMB(bytes) {
+    return (bytes / (1024 * 1024)).toFixed(1);
+  }
+
   // Same-origin chunked upload through server (zero CORS issues)
   r2FileInput.addEventListener('change', async () => {
     const file = r2FileInput.files?.[0];
@@ -347,31 +415,36 @@
 
     uploadProgressWrap.classList.remove('hidden');
     uploadProgressBar.style.width = '0%';
-    uploadProgressText.textContent = 'Preparing upload...';
+    uploadProgressText.textContent = `0% (0 / ${formatMB(file.size)} MB)`;
 
     const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB (minimum S3 multipart part size)
     let multipartKey = '';
     let multipartUploadId = '';
 
+    const updateProgressUI = (uploadedBytes) => {
+      const clamped = Math.min(uploadedBytes, file.size);
+      const pct = Math.round((clamped / file.size) * 100);
+      uploadProgressBar.style.width = `${pct}%`;
+      uploadProgressText.textContent = `${pct}% (${formatMB(clamped)} / ${formatMB(file.size)} MB)`;
+    };
+
     try {
       let streamUrl = '';
 
       if (file.size <= CHUNK_SIZE) {
-        uploadProgressText.textContent = 'Uploading...';
-        const res = await fetch('/api/s3/upload-small', {
-          method: 'POST',
-          headers: {
+        const data = await uploadWithProgress(
+          '/api/s3/upload-small',
+          {
             'Content-Type': 'application/octet-stream',
             'x-file-name': file.name,
             'x-file-type': file.type || 'video/mp4',
             'x-room-id': roomId,
           },
-          body: file,
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Upload failed');
+          file,
+          (loaded) => updateProgressUI(loaded)
+        );
         streamUrl = data.streamUrl;
-        uploadProgressBar.style.width = '100%';
+        updateProgressUI(file.size);
       } else {
         const startRes = await fetch('/api/s3/multipart/start', {
           method: 'POST',
@@ -396,23 +469,20 @@
           const end = Math.min(start + CHUNK_SIZE, file.size);
           const chunk = file.slice(start, end);
 
-          const partRes = await fetch('/api/s3/multipart/part', {
-            method: 'POST',
-            headers: {
+          const partData = await uploadWithProgress(
+            '/api/s3/multipart/part',
+            {
               'Content-Type': 'application/octet-stream',
               'x-s3-key': multipartKey,
               'x-upload-id': multipartUploadId,
               'x-part-number': String(i + 1),
             },
-            body: chunk,
-          });
-          const partData = await partRes.json();
-          if (!partRes.ok) throw new Error(partData.error || `Part ${i + 1} failed`);
+            chunk,
+            (loaded) => updateProgressUI(start + loaded)
+          );
 
           parts.push({ ETag: partData.ETag, PartNumber: partData.PartNumber });
-          const pct = Math.round(((i + 1) / totalParts) * 100);
-          uploadProgressBar.style.width = `${pct}%`;
-          uploadProgressText.textContent = `Uploading ${pct}% (${i + 1}/${totalParts})`;
+          updateProgressUI(end);
         }
 
         uploadProgressText.textContent = 'Finalizing...';
@@ -430,7 +500,7 @@
         streamUrl = completeData.streamUrl;
       }
 
-      uploadProgressText.textContent = 'Uploaded! Loading stream...';
+      uploadProgressText.textContent = 'Uploaded 100%! Loading stream...';
       cleanupP2P();
       currentMode = 'url';
       loadVideoUrl(streamUrl, false, 0);
@@ -569,6 +639,132 @@
       localStream = null;
     }
     isP2PHost = false;
+  }
+
+  // Voice Chat (WebRTC Audio-Only with independent volume sliders)
+  movieVolume.addEventListener('input', () => {
+    video.volume = Number(movieVolume.value);
+  });
+
+  voiceVolume.addEventListener('input', () => {
+    voiceAudio.volume = Number(voiceVolume.value);
+  });
+
+  btnVoiceToggle.addEventListener('click', async () => {
+    if (voiceEnabled) {
+      stopVoice();
+      return;
+    }
+    try {
+      voiceStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: false,
+        },
+        video: false,
+      });
+      voiceEnabled = true;
+      micMuted = false;
+      btnVoiceToggle.textContent = '🎙️ Voice On';
+      btnMicMute.textContent = '🔇 Mute';
+      btnMicMute.classList.remove('hidden');
+      voiceVolumeBar.classList.remove('hidden');
+      wsSend({ type: 'voice-ready' });
+      showToast('Voice chat enabled');
+    } catch (err) {
+      showToast(`Mic error: ${err.message}`);
+    }
+  });
+
+  btnMicMute.addEventListener('click', () => {
+    if (!voiceStream) return;
+    micMuted = !micMuted;
+    voiceStream.getAudioTracks().forEach((t) => {
+      t.enabled = !micMuted;
+    });
+    btnMicMute.textContent = micMuted ? '🎤 Unmute' : '🔇 Mute';
+  });
+
+  function stopVoice() {
+    voiceEnabled = false;
+    for (const id of voiceConnections.keys()) {
+      closeVoiceConnection(id);
+    }
+    if (voiceStream) {
+      voiceStream.getTracks().forEach((t) => t.stop());
+      voiceStream = null;
+    }
+    voiceAudio.srcObject = null;
+    btnVoiceToggle.textContent = '🎙️ Voice Off';
+    btnMicMute.classList.add('hidden');
+    voiceVolumeBar.classList.add('hidden');
+    wsSend({ type: 'voice-leave' });
+    showToast('Voice chat off');
+  }
+
+  function createVoiceConnection(remotePeerId) {
+    closeVoiceConnection(remotePeerId);
+    const pc = new RTCPeerConnection({ iceServers });
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate) {
+        wsSend({ type: 'voice-ice', targetId: remotePeerId, candidate: ev.candidate });
+      }
+    };
+
+    pc.ontrack = (ev) => {
+      if (ev.streams?.[0]) {
+        voiceAudio.srcObject = ev.streams[0];
+        voiceAudio.volume = Number(voiceVolume.value);
+        voiceAudio.play().catch(() => {});
+      }
+    };
+
+    if (voiceStream) {
+      voiceStream.getTracks().forEach((track) => pc.addTrack(track, voiceStream));
+    }
+
+    voiceConnections.set(remotePeerId, pc);
+    return pc;
+  }
+
+  async function createVoiceOffer(remotePeerId) {
+    if (!voiceStream) return;
+    const pc = createVoiceConnection(remotePeerId);
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    wsSend({ type: 'voice-offer', targetId: remotePeerId, sdp: offer });
+  }
+
+  async function handleVoiceOffer(senderId, sdp) {
+    const pc = createVoiceConnection(senderId);
+    await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    wsSend({ type: 'voice-answer', targetId: senderId, sdp: answer });
+  }
+
+  async function handleVoiceAnswer(senderId, sdp) {
+    const pc = voiceConnections.get(senderId);
+    if (pc) {
+      await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+    }
+  }
+
+  async function handleVoiceIce(senderId, candidate) {
+    const pc = voiceConnections.get(senderId);
+    if (pc && candidate) {
+      await pc.addIceCandidate(new RTCIceCandidate(candidate)).catch(() => {});
+    }
+  }
+
+  function closeVoiceConnection(peerId) {
+    const pc = voiceConnections.get(peerId);
+    if (pc) {
+      pc.close();
+      voiceConnections.delete(peerId);
+    }
   }
 
   // Floating reactions
