@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Watch Together</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>Watch Together</span>
+      </div>
+      <div class="room-pill">
+        <span id="roomCodeDisplay">------</span>
+        <button id="copyRoomBtn" class="icon-btn" title="Copy room code">Copy</button>
+      </div>
+    </header>
+
+    <section class="status-bar">
+      <div id="peersStatus" class="peers-status">Connecting...</div>
+      <div class="room-join-inline">
+        <input id="roomInput" type="text" maxlength="16" placeholder="Room code" />
+        <button id="joinRoomBtn" class="btn-small">Join</button>
+      </div>
+    </section>
+
+    <main class="player-wrap">
+      <div class="video-container">
+        <video id="videoPlayer" playsinline controls preload="metadata"></video>
+        <div id="emptyOverlay" class="empty-overlay">
+          <div class="empty-title">No video loaded yet</div>
+          <div class="empty-sub">Paste a link, upload to cloud, or stream P2P from your device below.</div>
+        </div>
+        <div id="reactionLayer" class="reaction-layer"></div>
+      </div>
+
+      <div class="controls-bar">
+        <button id="btnPlayPause" class="btn-primary">▶ Play</button>
+        <button id="btnBack10" class="btn-secondary">↺ 10s</button>
+        <button id="btnFwd10" class="btn-secondary">10s ↻</button>
+        <div class="reactions">
+          <button class="react-btn" data-emoji="❤️">❤️</button>
+          <button class="react-btn" data-emoji="😂">😂</button>
+          <button class="react-btn" data-emoji="😮">😮</button>
+          <button class="react-btn" data-emoji="🔥">🔥</button>
+        </div>
+      </div>
+
+      <div id="syncToast" class="sync-toast">Ready</div>
+    </main>
+
+    <section class="mode-tabs">
+      <button class="tab-btn active" data-tab="url">☁️ Cloud / Link</button>
+      <button class="tab-btn" data-tab="p2p">📡 Direct P2P</button>
+    </section>
+
+    <section id="panel-url" class="panel active">
+      <label class="field-label" for="videoUrlInput">Direct Video URL (.mp4, .webm, .m3u8)</label>
+      <div class="input-row">
+        <input id="videoUrlInput" type="url" placeholder="https://example.com/movie.mp4" />
+        <button id="loadUrlBtn" class="btn-primary">Load</button>
+      </div>
+
+      <div id="r2UploadBox" class="upload-box hidden">
+        <label class="field-label">Or upload to Cloudflare R2 (streams without filling her ROM)</label>
+        <input id="r2FileInput" type="file" accept="video/*" />
+        <div id="uploadProgressWrap" class="progress-wrap hidden">
+          <div id="uploadProgressBar" class="progress-bar"></div>
+          <span id="uploadProgressText">0%</span>
+        </div>
+      </div>
+
+      <p id="r2DisabledHint" class="hint hidden">
+        Tip: Configure Cloudflare R2 in <code>.env</code> for free 10 GB cloud uploads, or paste any direct video link above.
+      </p>
+    </section>
+
+    <section id="panel-p2p" class="panel">
+      <p class="hint">
+        Stream a video directly from your phone/PC to your partner via WebRTC.
+        <strong>0 bytes</strong> are saved on her phone, and no cloud upload is needed.
+      </p>
+      <label class="file-picker-btn">
+        <span>📁 Pick Video from Device &amp; Stream</span>
+        <input id="p2pFileInput" type="file" accept="video/*" hidden />
+      </label>
+      <div id="p2pStatus" class="p2p-status">Idle — pick a video to become the P2P host.</div>
+    </section>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
