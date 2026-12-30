@@ -340,7 +340,7 @@
     showToast('Video URL shared with room');
   });
 
-  // Cloudflare R2 Direct Upload
+  // Same-origin chunked upload through server (zero CORS issues)
   r2FileInput.addEventListener('change', async () => {
     const file = r2FileInput.files?.[0];
     if (!file) return;
@@ -349,41 +349,100 @@
     uploadProgressBar.style.width = '0%';
     uploadProgressText.textContent = 'Preparing upload...';
 
-    try {
-      const res = await fetch('/api/r2/presign-upload', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          filename: file.name,
-          contentType: file.type || 'video/mp4',
-          roomId,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Presign failed');
+    const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB (minimum S3 multipart part size)
+    let multipartKey = '';
+    let multipartUploadId = '';
 
-      await new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('PUT', data.uploadUrl);
-        xhr.setRequestHeader('Content-Type', file.type || 'video/mp4');
-        xhr.upload.onprogress = (e) => {
-          if (e.lengthComputable) {
-            const pct = Math.round((e.loaded / e.total) * 100);
-            uploadProgressBar.style.width = `${pct}%`;
-            uploadProgressText.textContent = `Uploading ${pct}%`;
-          }
-        };
-        xhr.onload = () => (xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error(`HTTP ${xhr.status}`)));
-        xhr.onerror = () => reject(new Error('Network error during upload'));
-        xhr.send(file);
-      });
+    try {
+      let streamUrl = '';
+
+      if (file.size <= CHUNK_SIZE) {
+        uploadProgressText.textContent = 'Uploading...';
+        const res = await fetch('/api/s3/upload-small', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'x-file-name': file.name,
+            'x-file-type': file.type || 'video/mp4',
+            'x-room-id': roomId,
+          },
+          body: file,
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Upload failed');
+        streamUrl = data.streamUrl;
+        uploadProgressBar.style.width = '100%';
+      } else {
+        const startRes = await fetch('/api/s3/multipart/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: file.name,
+            contentType: file.type || 'video/mp4',
+            roomId,
+          }),
+        });
+        const startData = await startRes.json();
+        if (!startRes.ok) throw new Error(startData.error || 'Failed to start upload');
+
+        multipartKey = startData.key;
+        multipartUploadId = startData.uploadId;
+
+        const totalParts = Math.ceil(file.size / CHUNK_SIZE);
+        const parts = [];
+
+        for (let i = 0; i < totalParts; i++) {
+          const start = i * CHUNK_SIZE;
+          const end = Math.min(start + CHUNK_SIZE, file.size);
+          const chunk = file.slice(start, end);
+
+          const partRes = await fetch('/api/s3/multipart/part', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'x-s3-key': multipartKey,
+              'x-upload-id': multipartUploadId,
+              'x-part-number': String(i + 1),
+            },
+            body: chunk,
+          });
+          const partData = await partRes.json();
+          if (!partRes.ok) throw new Error(partData.error || `Part ${i + 1} failed`);
+
+          parts.push({ ETag: partData.ETag, PartNumber: partData.PartNumber });
+          const pct = Math.round(((i + 1) / totalParts) * 100);
+          uploadProgressBar.style.width = `${pct}%`;
+          uploadProgressText.textContent = `Uploading ${pct}% (${i + 1}/${totalParts})`;
+        }
+
+        uploadProgressText.textContent = 'Finalizing...';
+        const completeRes = await fetch('/api/s3/multipart/complete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            key: multipartKey,
+            uploadId: multipartUploadId,
+            parts,
+          }),
+        });
+        const completeData = await completeRes.json();
+        if (!completeRes.ok) throw new Error(completeData.error || 'Failed to finalize upload');
+        streamUrl = completeData.streamUrl;
+      }
 
       uploadProgressText.textContent = 'Uploaded! Loading stream...';
       cleanupP2P();
       currentMode = 'url';
-      loadVideoUrl(data.streamUrl, false, 0);
-      wsSend({ type: 'set-url', videoUrl: data.streamUrl });
+      loadVideoUrl(streamUrl, false, 0);
+      wsSend({ type: 'set-url', videoUrl: streamUrl });
     } catch (err) {
+      if (multipartKey && multipartUploadId) {
+        fetch('/api/s3/multipart/abort', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ key: multipartKey, uploadId: multipartUploadId }),
+        }).catch(() => {});
+      }
       uploadProgressText.textContent = `Upload failed: ${err.message}`;
     }
   });
