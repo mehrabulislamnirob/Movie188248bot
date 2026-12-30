@@ -1,4 +1,4 @@
-import { S3Client, PutObjectCommand } from '@aws-sdk/client-s3';
+import { S3Client, PutObjectCommand, GetObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import crypto from 'node:crypto';
 
@@ -21,12 +21,11 @@ function getStorageConfig() {
 
 /**
  * Checks whether S3-compatible cloud storage (Backblaze B2, R2, etc.) is configured.
+ * S3_PUBLIC_URL is optional: if omitted, presigned GET URLs are used for Private buckets.
  */
 export function isR2Configured() {
   const cfg = getStorageConfig();
-  return Boolean(
-    cfg.endpoint && cfg.accessKeyId && cfg.secretAccessKey && cfg.bucketName && cfg.publicUrl
-  );
+  return Boolean(cfg.endpoint && cfg.accessKeyId && cfg.secretAccessKey && cfg.bucketName);
 }
 
 let s3Client = null;
@@ -47,8 +46,8 @@ function getClient() {
 }
 
 /**
- * Generates a presigned PUT URL so the browser/Mini App uploads directly to cloud storage
- * without buffering large video files through the Node.js server.
+ * Generates a presigned PUT URL for direct upload and a stream URL
+ * (either public URL or a 24h presigned GET URL for Private buckets).
  */
 export async function createPresignedUpload({ filename, contentType, roomId }) {
   if (!isR2Configured()) {
@@ -60,15 +59,26 @@ export async function createPresignedUpload({ filename, contentType, roomId }) {
   const id = crypto.randomBytes(6).toString('hex');
   const key = `rooms/${roomId || 'general'}/${id}-${safeName}`;
 
-  const command = new PutObjectCommand({
+  const client = getClient();
+  const putCommand = new PutObjectCommand({
     Bucket: cfg.bucketName,
     Key: key,
     ContentType: contentType || 'video/mp4',
   });
 
-  const uploadUrl = await getSignedUrl(getClient(), command, { expiresIn: 3600 });
-  const basePublicUrl = cfg.publicUrl.replace(/\/+$/, '');
-  const streamUrl = `${basePublicUrl}/${key}`;
+  const uploadUrl = await getSignedUrl(client, putCommand, { expiresIn: 3600 });
+
+  let streamUrl;
+  if (cfg.publicUrl) {
+    const basePublicUrl = cfg.publicUrl.replace(/\/+$/, '');
+    streamUrl = `${basePublicUrl}/${key}`;
+  } else {
+    const getCommand = new GetObjectCommand({
+      Bucket: cfg.bucketName,
+      Key: key,
+    });
+    streamUrl = await getSignedUrl(client, getCommand, { expiresIn: 86400 });
+  }
 
   return { uploadUrl, streamUrl, key };
 }
