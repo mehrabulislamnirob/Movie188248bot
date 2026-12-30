@@ -213,7 +213,10 @@ export function attachWebSocketServer(httpServer) {
 
         case 'webrtc-offer':
         case 'webrtc-answer':
-        case 'webrtc-ice': {
+        case 'webrtc-ice':
+        case 'voice-offer':
+        case 'voice-answer':
+        case 'voice-ice': {
           const target = currentRoom.peers.get(msg.targetId);
           if (target) {
             sendJson(target.ws, {
@@ -222,6 +225,20 @@ export function attachWebSocketServer(httpServer) {
               senderName: peerName,
             });
           }
+          break;
+        }
+
+        case 'voice-ready':
+        case 'voice-leave': {
+          broadcast(
+            currentRoom,
+            {
+              type: msg.type,
+              senderId: peerId,
+              senderName: peerName,
+            },
+            peerId
+          );
           break;
         }
 
