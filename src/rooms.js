@@ -11,7 +11,7 @@ function getOrCreateRoom(roomId) {
   if (!rooms.has(roomId)) {
     rooms.set(roomId, {
       id: roomId,
-      mode: 'url', // 'url' | 'p2p'
+      mode: 'url', // 'url' | 'youtube' | 'p2p'
       videoUrl: '',
       playing: false,
       currentTime: 0,
@@ -145,12 +145,36 @@ export function attachWebSocketServer(httpServer) {
           currentRoom.playing = false;
           currentRoom.currentTime = 0;
           currentRoom.updatedAt = Date.now();
-          broadcast(currentRoom, {
-            type: 'url-changed',
-            videoUrl: currentRoom.videoUrl,
-            by: peerName,
-            senderId: peerId,
-          });
+          broadcast(
+            currentRoom,
+            {
+              type: 'url-changed',
+              videoUrl: currentRoom.videoUrl,
+              by: peerName,
+              senderId: peerId,
+            },
+            peerId
+          );
+          break;
+        }
+
+        case 'set-youtube': {
+          currentRoom.mode = 'youtube';
+          currentRoom.p2pHostId = null;
+          currentRoom.videoUrl = String(msg.videoUrl || '').trim();
+          currentRoom.playing = false;
+          currentRoom.currentTime = 0;
+          currentRoom.updatedAt = Date.now();
+          broadcast(
+            currentRoom,
+            {
+              type: 'youtube-changed',
+              videoUrl: currentRoom.videoUrl,
+              by: peerName,
+              senderId: peerId,
+            },
+            peerId
+          );
           break;
         }
 

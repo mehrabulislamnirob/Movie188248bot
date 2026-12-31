@@ -48,6 +48,11 @@ function getClient() {
       region: cfg.region,
       endpoint: cfg.endpoint,
       forcePathStyle: Boolean(process.env.S3_ENDPOINT),
+      // Skip SDK-added CRC32 checksum bodies on uploads: Backblaze B2 and other
+      // S3-compatible stores don't need them, and skipping saves CPU/time.
+      requestChecksumCalculation: 'WHEN_REQUIRED',
+      responseChecksumValidation: 'WHEN_REQUIRED',
+      maxAttempts: 3,
       credentials: {
         accessKeyId: cfg.accessKeyId,
         secretAccessKey: cfg.secretAccessKey,
@@ -76,7 +81,7 @@ async function getStreamUrl(cfg, client, key) {
 }
 
 /**
- * Uploads a small file (<= 5 MB) directly through the server (same-origin, zero CORS).
+ * Uploads a small file (<= 8 MB) directly through the server (same-origin, zero CORS).
  */
 export async function uploadSmallObject({ filename, contentType, roomId, body }) {
   if (!isR2Configured()) throw new Error('Cloud storage is not configured.');

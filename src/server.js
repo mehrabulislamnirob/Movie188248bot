@@ -42,7 +42,7 @@ app.get('/api/config', (_req, res) => {
 // Same-origin upload endpoints (eliminates all browser CORS issues with Backblaze B2)
 app.post(
   '/api/s3/upload-small',
-  express.raw({ type: 'application/octet-stream', limit: '6mb' }),
+  express.raw({ type: 'application/octet-stream', limit: '12mb' }),
   async (req, res) => {
     try {
       const filename = String(req.headers['x-file-name'] || 'video.mp4');
@@ -75,7 +75,7 @@ app.post('/api/s3/multipart/start', async (req, res) => {
 
 app.post(
   '/api/s3/multipart/part',
-  express.raw({ type: 'application/octet-stream', limit: '7mb' }),
+  express.raw({ type: 'application/octet-stream', limit: '12mb' }),
   async (req, res) => {
     try {
       const key = String(req.headers['x-s3-key'] || '');
