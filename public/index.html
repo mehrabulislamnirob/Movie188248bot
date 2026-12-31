@@ -31,11 +31,19 @@
     <main class="player-wrap">
       <div class="video-container">
         <video id="videoPlayer" playsinline controls preload="metadata"></video>
+        <div id="ytWrap" class="yt-wrap hidden"></div>
+        <div id="ytError" class="yt-error hidden"></div>
         <div id="emptyOverlay" class="empty-overlay">
           <div class="empty-title">No video loaded yet</div>
           <div class="empty-sub">Paste a link, upload to cloud, or stream P2P from your device below.</div>
         </div>
         <div id="reactionLayer" class="reaction-layer"></div>
+      </div>
+
+      <div id="ytSeekRow" class="yt-seek-row hidden">
+        <span id="ytCurTime">0:00</span>
+        <input id="ytSeekRange" type="range" min="0" max="0" step="0.1" value="0" />
+        <span id="ytDurTime">0:00</span>
       </div>
 
       <div class="controls-bar">
@@ -69,7 +77,8 @@
 
     <section class="mode-tabs">
       <button class="tab-btn active" data-tab="url">☁️ Cloud / Link</button>
-      <button class="tab-btn" data-tab="p2p">📡 Direct P2P</button>
+      <button class="tab-btn" data-tab="youtube">▶️ YouTube</button>
+      <button class="tab-btn" data-tab="p2p">📡 P2P</button>
     </section>
 
     <section id="panel-url" class="panel active">
@@ -90,6 +99,18 @@
 
       <p id="r2DisabledHint" class="hint hidden">
         Tip: Configure Backblaze B2 (10 GB free, no card) or Cloudflare R2 in <code>.env</code> for cloud uploads, or paste any direct video link above.
+      </p>
+    </section>
+
+    <section id="panel-youtube" class="panel">
+      <label class="field-label" for="youtubeUrlInput">YouTube link (watch, youtu.be, shorts, live)</label>
+      <div class="input-row">
+        <input id="youtubeUrlInput" type="url" placeholder="https://www.youtube.com/watch?v=..." />
+        <button id="loadYoutubeBtn" class="btn-primary">Load</button>
+      </div>
+      <p class="hint">
+        Both of you watch through YouTube's own player. Play, pause and ±10s stay synced from either phone.
+        Some videos block embedding — if YouTube refuses, try another link.
       </p>
     </section>
 

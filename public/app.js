@@ -21,7 +21,16 @@
 
   const tabBtns = document.querySelectorAll('.tab-btn');
   const panelUrl = document.getElementById('panel-url');
+  const panelYoutube = document.getElementById('panel-youtube');
   const panelP2p = document.getElementById('panel-p2p');
+  const youtubeUrlInput = document.getElementById('youtubeUrlInput');
+  const loadYoutubeBtn = document.getElementById('loadYoutubeBtn');
+  const ytWrap = document.getElementById('ytWrap');
+  const ytError = document.getElementById('ytError');
+  const ytSeekRow = document.getElementById('ytSeekRow');
+  const ytSeekRange = document.getElementById('ytSeekRange');
+  const ytCurTime = document.getElementById('ytCurTime');
+  const ytDurTime = document.getElementById('ytDurTime');
   const videoUrlInput = document.getElementById('videoUrlInput');
   const loadUrlBtn = document.getElementById('loadUrlBtn');
   const r2UploadBox = document.getElementById('r2UploadBox');
@@ -43,7 +52,7 @@
   let ws = null;
   let myPeerId = null;
   let roomId = resolveInitialRoom();
-  let currentMode = 'url'; // 'url' | 'p2p'
+  let currentMode = 'url'; // 'url' | 'youtube' | 'p2p'
   let isP2PHost = false;
   let p2pHostId = null;
   let suppressSync = false;
@@ -54,6 +63,15 @@
   let voiceStream = null;
   let voiceEnabled = false;
   let micMuted = false;
+  let ytPlayer = null;
+  let ytReady = false;
+  let ytPlaying = false;
+  let ytVideoId = '';
+  let ytLoadToken = 0;
+  let ytTarget = { playing: false, time: 0, at: Date.now() };
+  let ytApiPromise = null;
+  let ytSeeking = false;
+  let ytNudgeCount = 0;
 
   const userName =
     tg?.initDataUnsafe?.user?.first_name ||
@@ -72,8 +90,334 @@
     syncToast.textContent = msg;
   }
 
+  // ----------------------------- YouTube (synced) -----------------------------
+  function parseYouTubeId(input) {
+    const raw = String(input || '').trim();
+    if (!raw) return null;
+    let s = raw;
+    if (!/^https?:\/\//i.test(s)) {
+      if (/^[A-Za-z0-9_-]{11}$/.test(s)) return s;
+      if (/^(www\.|m\.)?(youtube\.com|youtu\.be|youtube-nocookie\.com)\//i.test(s)) s = `https://${s}`;
+      else return null;
+    }
+    let u;
+    try {
+      u = new URL(s);
+    } catch {
+      return null;
+    }
+    const host = u.hostname.toLowerCase().replace(/^www\.|^m\.|^music\./, '');
+    if (host !== 'youtube.com' && host !== 'youtu.be' && host !== 'youtube-nocookie.com') return null;
+    let id = '';
+    if (host === 'youtu.be') {
+      id = u.pathname.split('/').filter(Boolean)[0] || '';
+    } else if (u.pathname === '/watch') {
+      id = u.searchParams.get('v') || '';
+    } else {
+      const m = u.pathname.match(/^\/(?:embed|shorts|live|v|e)\/([^/?#]+)/);
+      if (m) id = m[1];
+    }
+    return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+  }
+
+  function ytEmbedErrorText(code) {
+    switch (Number(code)) {
+      case 2: return 'That link is not a playable video. Try another YouTube link.';
+      case 5: return 'This video can’t play inside Telegram. Try another link.';
+      case 100: return 'Video not found. It may be private or deleted — try another link.';
+      case 101:
+      case 150: return 'This video blocks embedding, so it can’t be played here. Try another link.';
+      case 152:
+      case 153: return 'YouTube refused to play this video here. Try another link.';
+      default: return 'This video can’t be played here. Try another link.';
+    }
+  }
+
+  function loadYouTubeApi(timeoutMs = 10000) {
+    if (window.YT && window.YT.Player) return Promise.resolve(window.YT);
+    if (ytApiPromise) return ytApiPromise;
+    ytApiPromise = new Promise((resolve, reject) => {
+      let done = false;
+      const finish = (fn) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        fn();
+      };
+      const timer = setTimeout(() => {
+        finish(() => {
+          ytApiPromise = null;
+          reject(new Error('youtube-timeout'));
+        });
+      }, timeoutMs);
+      const prev = window.onYouTubeIframeAPIReady;
+      window.onYouTubeIframeAPIReady = () => {
+        try { prev?.(); } catch { /* ignore */ }
+        finish(() => {
+          if (window.YT && window.YT.Player) resolve(window.YT);
+          else {
+            ytApiPromise = null;
+            reject(new Error('youtube-missing'));
+          }
+        });
+      };
+      const tag = document.createElement('script');
+      tag.src = 'https://www.youtube.com/iframe_api';
+      tag.async = true;
+      tag.onerror = () => {
+        finish(() => {
+          ytApiPromise = null;
+          reject(new Error('youtube-load-failed'));
+        });
+      };
+      document.head.appendChild(tag);
+    });
+    return ytApiPromise;
+  }
+
+  function getExpectedYtTime() {
+    if (!ytTarget.playing) return ytTarget.time;
+    return ytTarget.time + Math.max(0, (Date.now() - ytTarget.at) / 1000);
+  }
+
+  function setYtTarget(playing, time, at = Date.now()) {
+    ytTarget = {
+      playing: Boolean(playing),
+      time: Math.max(0, Number.isFinite(Number(time)) ? Number(time) : 0),
+      at,
+    };
+    ytNudgeCount = 0;
+  }
+
+  function formatTime(sec) {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    if (m >= 60) return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
+    return `${m}:${String(r).padStart(2, '0')}`;
+  }
+
+  function updateYtSeekUI() {
+    const show = currentMode === 'youtube' && ytReady && ytError.classList.contains('hidden');
+    ytSeekRow.classList.toggle('hidden', !show);
+    if (!show) return;
+    let dur = 0;
+    try {
+      dur = Number(ytPlayer?.getDuration?.() ?? 0);
+    } catch { /* ignore */ }
+    if (!Number.isFinite(dur) || dur < 0) dur = 0;
+    const cur = Math.min(getYtPosition(), dur || getYtPosition());
+    ytDurTime.textContent = formatTime(dur);
+    if (!ytSeeking) {
+      ytSeekRange.max = String(dur || 0);
+      ytSeekRange.value = String(cur);
+      ytCurTime.textContent = formatTime(cur);
+    }
+  }
+
+  function getYtPosition() {
+    // While the room expects playback but this phone hasn't started yet
+    // (cued / waiting on autoplay), report the room's expected position.
+    if (ytTarget.playing && !ytPlaying) return getExpectedYtTime();
+    try {
+      if (ytPlayer && ytReady) {
+        const t = Number(ytPlayer.getCurrentTime?.() ?? 0);
+        if (Number.isFinite(t)) return Math.max(0, t);
+      }
+    } catch { /* ignore */ }
+    return getExpectedYtTime();
+  }
+
+  function showYtError(msg) {
+    ytError.textContent = msg;
+    ytError.classList.remove('hidden');
+  }
+
+  function hideYtError() {
+    ytError.textContent = '';
+    ytError.classList.add('hidden');
+  }
+
+  function destroyYouTubePlayer() {
+    ytLoadToken++;
+    try { ytPlayer?.destroy?.(); } catch { /* ignore */ }
+    ytPlayer = null;
+    ytReady = false;
+    ytPlaying = false;
+    ytVideoId = '';
+    ytWrap.innerHTML = '';
+    ytWrap.classList.add('hidden');
+    ytSeeking = false;
+    hideYtError();
+    updateYtSeekUI();
+    updatePlayButton();
+  }
+
+  function applyYouTubeTarget(seekThreshold = 0.5) {
+    if (currentMode !== 'youtube' || !ytReady || !ytPlayer) return;
+    const expected = getExpectedYtTime();
+    let pos = 0;
+    let st = -1;
+    try {
+      pos = Number(ytPlayer.getCurrentTime?.() ?? 0);
+      st = Number(ytPlayer.getPlayerState?.() ?? -1);
+    } catch {
+      return;
+    }
+    try {
+      if (Math.abs(pos - expected) > seekThreshold) {
+        ytPlayer.seekTo?.(expected, true);
+      }
+      if (ytTarget.playing) {
+        if (st !== 1) ytPlayer.playVideo?.();
+      } else if (st === 1) {
+        ytPlayer.pauseVideo?.();
+      }
+    } catch { /* ignore */ }
+    ytPlaying = ytTarget.playing;
+    updatePlayButton();
+  }
+
+  function loadYouTube(videoUrl, shouldPlay = false, startTime = 0) {
+    const videoId = parseYouTubeId(videoUrl);
+    if (!videoId) {
+      showToast('That doesn’t look like a YouTube link. Paste a watch, youtu.be, shorts or live link.');
+      return;
+    }
+    destroyYouTubePlayer();
+    const token = ytLoadToken;
+    currentMode = 'youtube';
+    ytVideoId = videoId;
+    ytPlaying = Boolean(shouldPlay);
+    setYtTarget(shouldPlay, startTime);
+    updatePlayButton();
+    youtubeUrlInput.value = videoUrl;
+    emptyOverlay.classList.add('hidden');
+    ytWrap.classList.remove('hidden');
+
+    // Stop any HTML5 video/audio so it can't overlap the YouTube player.
+    try {
+      video.pause();
+      video.srcObject = null;
+      video.removeAttribute('src');
+      video.load();
+    } catch { /* ignore */ }
+
+    const host = document.createElement('div');
+    host.style.width = '100%';
+    host.style.height = '100%';
+    ytWrap.appendChild(host);
+
+    let player = null;
+    loadYouTubeApi()
+      .then((YT) => {
+        if (token !== ytLoadToken || !host.isConnected) return;
+        player = new YT.Player(host, {
+          width: '100%',
+          height: '100%',
+          videoId,
+          playerVars: {
+            playsinline: 1,
+            controls: 0,
+            disablekb: 1,
+            modestbranding: 1,
+            rel: 0,
+            fs: 0,
+            iv_load_policy: 3,
+            enablejsapi: 1,
+            autoplay: 0,
+            origin: location.origin,
+          },
+          events: {
+            onReady: () => {
+              if (token !== ytLoadToken) return;
+              ytPlayer = player;
+              ytReady = true;
+              hideYtError();
+              applyYouTubeTarget();
+              updateYtSeekUI();
+            },
+            onStateChange: (ev) => {
+              if (token !== ytLoadToken) return;
+              const st = Number(ev?.data);
+              if (st === 1) {
+                ytPlaying = true;
+                ytNudgeCount = 0;
+                updatePlayButton();
+                updateYtSeekUI();
+              } else if (st === 2 || st === 5) {
+                ytPlaying = false;
+                updatePlayButton();
+                updateYtSeekUI();
+              } else if (st === 3) {
+                updateYtSeekUI();
+              } else if (st === 0) {
+                // Reached the end — park both phones paused at the start.
+                ytPlaying = false;
+                setYtTarget(false, 0);
+                updatePlayButton();
+                wsSend({ type: 'sync', action: 'pause', currentTime: 0 });
+              }
+            },
+            onError: (ev) => {
+              if (token !== ytLoadToken) return;
+              ytPlaying = false;
+              updatePlayButton();
+              showYtError(ytEmbedErrorText(ev?.data));
+              ytSeekRow.classList.add('hidden');
+              try { player?.pauseVideo?.(); } catch { /* ignore */ }
+            },
+          },
+        });
+        if (token !== ytLoadToken) {
+          try { player.destroy?.(); } catch { /* ignore */ }
+          return;
+        }
+        ytPlayer = player;
+      })
+      .catch((err) => {
+        if (token !== ytLoadToken) return;
+        const m = String(err?.message || err || '');
+        showYtError(
+          m === 'youtube-timeout' || m === 'youtube-load-failed' || m === 'youtube-missing'
+            ? 'YouTube could not load. Check your internet and try again.'
+            : 'Could not start the YouTube player. Try another link.'
+        );
+      });
+  }
+
+  function applyYouTubeSync(action, targetTime, playing, byName) {
+    const time = Number.isFinite(Number(targetTime)) ? Math.max(0, Number(targetTime)) : getExpectedYtTime();
+    const wantPlay =
+      typeof playing === 'boolean'
+        ? playing
+        : action === 'play'
+          ? true
+          : action === 'pause'
+            ? false
+            : ytTarget.playing;
+    setYtTarget(wantPlay, time);
+    ytPlaying = wantPlay;
+    updatePlayButton();
+    if (ytReady && ytPlayer) {
+      try {
+        const local = Number(ytPlayer.getCurrentTime?.() ?? 0);
+        if (action === 'seek' || Math.abs(local - time) > 1.2) {
+          ytPlayer.seekTo?.(time, true);
+        }
+        if (wantPlay) ytPlayer.playVideo?.();
+        else ytPlayer.pauseVideo?.();
+      } catch { /* ignore */ }
+    }
+    if (byName) {
+      const verb = action === 'seek' ? 'seeked' : action === 'play' ? 'played' : action === 'pause' ? 'paused' : 'synced';
+      showToast(`${byName} ${verb}`);
+    }
+  }
+
   function updatePlayButton() {
-    btnPlayPause.textContent = video.paused ? '▶ Play' : '⏸ Pause';
+    const playing = currentMode === 'youtube' ? ytPlaying : !video.paused;
+    btnPlayPause.textContent = playing ? '⏸ Pause' : '▶ Play';
   }
 
   function updatePeersUI(peers) {
@@ -88,6 +432,7 @@
   function switchTab(mode) {
     tabBtns.forEach((b) => b.classList.toggle('active', b.dataset.tab === mode));
     panelUrl.classList.toggle('active', mode === 'url');
+    panelYoutube.classList.toggle('active', mode === 'youtube');
     panelP2p.classList.toggle('active', mode === 'p2p');
   }
 
@@ -141,8 +486,13 @@
           updatePeersUI(st.peers);
           switchTab(currentMode);
 
+          if (currentMode !== 'youtube' && (ytPlayer || ytVideoId)) {
+            destroyYouTubePlayer();
+          }
           if (currentMode === 'url' && st.videoUrl) {
             loadVideoUrl(st.videoUrl, st.playing, st.currentTime);
+          } else if (currentMode === 'youtube' && st.videoUrl) {
+            loadYouTube(st.videoUrl, st.playing, st.currentTime);
           } else if (currentMode === 'p2p' && p2pHostId && p2pHostId !== myPeerId) {
             p2pStatus.textContent = 'Host is streaming P2P. Connecting...';
             wsSend({ type: 'p2p-request-offer', targetId: p2pHostId });
@@ -173,13 +523,26 @@
 
         case 'url-changed':
           cleanupP2P();
+          if (ytPlayer || ytVideoId) destroyYouTubePlayer();
           currentMode = 'url';
           switchTab('url');
           loadVideoUrl(msg.videoUrl, false, 0);
           showToast(`${msg.by} loaded a video`);
           break;
 
+        case 'youtube-changed':
+          cleanupP2P();
+          currentMode = 'youtube';
+          switchTab('youtube');
+          loadYouTube(msg.videoUrl, false, 0);
+          showToast(`${msg.by} loaded a YouTube video`);
+          break;
+
         case 'sync': {
+          if (currentMode === 'youtube') {
+            applyYouTubeSync(msg.action, msg.currentTime, msg.playing, msg.by);
+            return;
+          }
           // If P2P viewer receives a sync command or host receives viewer's control request
           if (currentMode === 'p2p' && !isP2PHost) {
             // Viewer's MediaStream follows host's stream automatically; just update toast
@@ -192,6 +555,8 @@
         }
 
         case 'p2p-host-ready':
+          if (ytPlayer || ytVideoId) destroyYouTubePlayer();
+          try { video.pause(); } catch { /* ignore */ }
           currentMode = 'p2p';
           isP2PHost = false;
           p2pHostId = msg.hostId;
@@ -263,6 +628,7 @@
   // Video URL & Sync logic
   function loadVideoUrl(url, shouldPlay = false, startTime = 0) {
     if (!url) return;
+    if (ytPlayer || ytVideoId) destroyYouTubePlayer();
     videoUrlInput.value = url;
     video.srcObject = null;
     video.src = url;
@@ -308,6 +674,7 @@
 
   // Native <video> events (when user taps native controls)
   video.addEventListener('play', () => {
+    if (currentMode === 'youtube') return;
     updatePlayButton();
     if (suppressSync) return;
     if (currentMode === 'p2p' && !isP2PHost) return;
@@ -315,6 +682,7 @@
   });
 
   video.addEventListener('pause', () => {
+    if (currentMode === 'youtube') return;
     updatePlayButton();
     if (suppressSync) return;
     if (currentMode === 'p2p' && !isP2PHost) return;
@@ -322,13 +690,39 @@
   });
 
   video.addEventListener('seeked', () => {
+    if (currentMode === 'youtube') return;
     if (suppressSync) return;
     if (currentMode === 'p2p' && !isP2PHost) return;
     wsSend({ type: 'sync', action: 'seek', currentTime: video.currentTime });
   });
 
-  // Shared Control Bar buttons (work for both URL & P2P modes, even for P2P viewer!)
+  // Shared Control Bar buttons (work for URL, YouTube & P2P modes, even for P2P viewer!)
   btnPlayPause.addEventListener('click', () => {
+    if (currentMode === 'youtube') {
+      if (!ytReady && !ytPlayer) {
+        showToast('YouTube player is still loading...');
+        return;
+      }
+      const action = ytPlaying ? 'pause' : 'play';
+      // Starting from a paused/blocked state resumes at the room's expected
+      // position, not at whatever stale spot the local player was parked on.
+      const pos = action === 'play' ? (ytPlaying ? getYtPosition() : getExpectedYtTime()) : getYtPosition();
+      ytPlaying = action === 'play';
+      setYtTarget(ytPlaying, pos);
+      updatePlayButton();
+      try {
+        if (action === 'play') {
+          if (ytReady && Math.abs(Number(ytPlayer?.getCurrentTime?.() ?? 0) - pos) > 1) {
+            ytPlayer?.seekTo?.(pos, true);
+          }
+          ytPlayer?.playVideo?.();
+        } else {
+          ytPlayer?.pauseVideo?.();
+        }
+      } catch { /* ignore */ }
+      wsSend({ type: 'sync', action, currentTime: pos });
+      return;
+    }
     if (currentMode === 'p2p' && !isP2PHost) {
       const action = video.paused ? 'play' : 'pause';
       wsSend({ type: 'sync', action });
@@ -341,7 +735,22 @@
     else video.pause();
   });
 
+  function seekYouTubeTo(pos, send = true) {
+    const target = Math.max(0, Number(pos) || 0);
+    const keepPlaying = ytTarget.playing;
+    setYtTarget(keepPlaying, target);
+    try { ytPlayer?.seekTo?.(target, true); } catch { /* ignore */ }
+    ytSeekRange.value = String(target);
+    ytCurTime.textContent = formatTime(target);
+    if (send) wsSend({ type: 'sync', action: 'seek', currentTime: target });
+  }
+
   function seekDelta(delta) {
+    if (currentMode === 'youtube') {
+      const base = ytPlaying ? getYtPosition() : getExpectedYtTime();
+      seekYouTubeTo(base + delta);
+      return;
+    }
     if (currentMode === 'p2p' && !isP2PHost) {
       // Request host to seek relative to current
       wsSend({ type: 'sync', action: 'seek', currentTime: Math.max(0, video.currentTime + delta) });
@@ -350,8 +759,24 @@
     video.currentTime = Math.max(0, video.currentTime + delta);
   }
 
+  function youtubeTargetPlaying() {
+    return ytTarget.playing;
+  }
+
   btnBack10.addEventListener('click', () => seekDelta(-10));
   btnFwd10.addEventListener('click', () => seekDelta(10));
+
+  // Shared YouTube timeline scrubber (works from either phone)
+  ytSeekRange.addEventListener('input', () => {
+    ytSeeking = true;
+    const v = Number(ytSeekRange.value) || 0;
+    ytCurTime.textContent = formatTime(v);
+  });
+  ytSeekRange.addEventListener('change', () => {
+    const v = Number(ytSeekRange.value) || 0;
+    ytSeeking = false;
+    seekYouTubeTo(v);
+  });
 
   // Room controls
   copyRoomBtn.addEventListener('click', () => {
@@ -366,11 +791,18 @@
     wsSend({ type: 'join', roomId, name: userName });
   });
 
-  // Load URL
+  // Load URL (YouTube links pasted here automatically use the synced YouTube player)
   loadUrlBtn.addEventListener('click', () => {
     const url = videoUrlInput.value.trim();
     if (!url) return;
     cleanupP2P();
+    if (parseYouTubeId(url)) {
+      switchTab('youtube');
+      loadYouTube(url, false, 0);
+      wsSend({ type: 'set-youtube', videoUrl: url });
+      showToast('YouTube video shared with room');
+      return;
+    }
     currentMode = 'url';
     isP2PHost = false;
     loadVideoUrl(url, false, 0);
@@ -378,10 +810,33 @@
     showToast('Video URL shared with room');
   });
 
+  // Load YouTube
+  loadYoutubeBtn.addEventListener('click', () => {
+    const url = youtubeUrlInput.value.trim();
+    if (!parseYouTubeId(url)) {
+      showToast('Paste a valid YouTube link (youtube.com/watch?v=… or youtu.be/…)');
+      youtubeUrlInput.focus();
+      return;
+    }
+    cleanupP2P();
+    switchTab('youtube');
+    loadYouTube(url, false, 0);
+    wsSend({ type: 'set-youtube', videoUrl: url });
+    showToast('YouTube video shared with room');
+  });
+
+  youtubeUrlInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') loadYoutubeBtn.click();
+  });
+  videoUrlInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') loadUrlBtn.click();
+  });
+
   function uploadWithProgress(url, headers, body, onBytes) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', url);
+      xhr.timeout = 180000;
       for (const [k, v] of Object.entries(headers)) {
         xhr.setRequestHeader(k, v);
       }
@@ -400,6 +855,8 @@
         }
       };
       xhr.onerror = () => reject(new Error('Network error during upload'));
+      xhr.ontimeout = () => reject(new Error('Upload timed out — check your connection and try again'));
+      xhr.onabort = () => reject(new Error('Upload cancelled'));
       xhr.send(body);
     });
   }
@@ -408,7 +865,12 @@
     return (bytes / (1024 * 1024)).toFixed(1);
   }
 
+  function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
   // Same-origin chunked upload through server (zero CORS issues)
+  // 8 MB parts, 4 in parallel + automatic retries => much faster uploads for big movies.
   r2FileInput.addEventListener('change', async () => {
     const file = r2FileInput.files?.[0];
     if (!file) return;
@@ -417,11 +879,15 @@
     uploadProgressBar.style.width = '0%';
     uploadProgressText.textContent = `0% (0 / ${formatMB(file.size)} MB)`;
 
-    const CHUNK_SIZE = 5 * 1024 * 1024; // 5 MB (minimum S3 multipart part size)
+    const CHUNK_SIZE = 8 * 1024 * 1024; // 8 MB parts (S3 minimum is 5 MB)
+    const UPLOAD_CONCURRENCY = 4; // parallel part uploads
+    const PART_RETRIES = 3;
     let multipartKey = '';
     let multipartUploadId = '';
+    let uploadFailed = false;
 
     const updateProgressUI = (uploadedBytes) => {
+      if (uploadFailed) return;
       const clamped = Math.min(uploadedBytes, file.size);
       const pct = Math.round((clamped / file.size) * 100);
       uploadProgressBar.style.width = `${pct}%`;
@@ -462,28 +928,74 @@
         multipartUploadId = startData.uploadId;
 
         const totalParts = Math.ceil(file.size / CHUNK_SIZE);
-        const parts = [];
-
+        const partSizes = [];
         for (let i = 0; i < totalParts; i++) {
           const start = i * CHUNK_SIZE;
+          partSizes.push(Math.min(CHUNK_SIZE, file.size - start));
+        }
+        const parts = new Array(totalParts);
+        const partLoaded = new Array(totalParts).fill(0);
+
+        const updateFromParts = () => {
+          let uploaded = 0;
+          for (let i = 0; i < totalParts; i++) {
+            uploaded += Math.min(partLoaded[i] || 0, partSizes[i]);
+          }
+          updateProgressUI(uploaded);
+        };
+
+        const uploadPart = async (index) => {
+          const start = index * CHUNK_SIZE;
           const end = Math.min(start + CHUNK_SIZE, file.size);
           const chunk = file.slice(start, end);
+          let lastErr = null;
 
-          const partData = await uploadWithProgress(
-            '/api/s3/multipart/part',
-            {
-              'Content-Type': 'application/octet-stream',
-              'x-s3-key': multipartKey,
-              'x-upload-id': multipartUploadId,
-              'x-part-number': String(i + 1),
-            },
-            chunk,
-            (loaded) => updateProgressUI(start + loaded)
-          );
+          for (let attempt = 1; attempt <= PART_RETRIES; attempt++) {
+            try {
+              partLoaded[index] = 0;
+              const partData = await uploadWithProgress(
+                '/api/s3/multipart/part',
+                {
+                  'Content-Type': 'application/octet-stream',
+                  'x-s3-key': multipartKey,
+                  'x-upload-id': multipartUploadId,
+                  'x-part-number': String(index + 1),
+                },
+                chunk,
+                (loaded) => {
+                  partLoaded[index] = loaded;
+                  updateFromParts();
+                }
+              );
+              if (!partData || !partData.ETag) throw new Error(`Part ${index + 1} missing ETag`);
+              partLoaded[index] = partSizes[index];
+              updateFromParts();
+              return {
+                ETag: partData.ETag,
+                PartNumber: partData.PartNumber || index + 1,
+              };
+            } catch (err) {
+              lastErr = err;
+              if (attempt < PART_RETRIES) await sleep(600 * attempt);
+            }
+          }
+          throw lastErr || new Error(`Part ${index + 1} failed`);
+        };
 
-          parts.push({ ETag: partData.ETag, PartNumber: partData.PartNumber });
-          updateProgressUI(end);
+        let nextPart = 0;
+        const worker = async () => {
+          while (true) {
+            const index = nextPart++;
+            if (index >= totalParts) return;
+            parts[index] = await uploadPart(index);
+          }
+        };
+        const workers = [];
+        for (let w = 0; w < Math.min(UPLOAD_CONCURRENCY, totalParts); w++) {
+          workers.push(worker());
         }
+        await Promise.all(workers);
+        updateProgressUI(file.size);
 
         uploadProgressText.textContent = 'Finalizing...';
         const completeRes = await fetch('/api/s3/multipart/complete', {
@@ -502,10 +1014,12 @@
 
       uploadProgressText.textContent = 'Uploaded 100%! Loading stream...';
       cleanupP2P();
+      if (ytPlayer || ytVideoId) destroyYouTubePlayer();
       currentMode = 'url';
       loadVideoUrl(streamUrl, false, 0);
       wsSend({ type: 'set-url', videoUrl: streamUrl });
     } catch (err) {
+      uploadFailed = true;
       if (multipartKey && multipartUploadId) {
         fetch('/api/s3/multipart/abort', {
           method: 'POST',
@@ -530,6 +1044,7 @@
     }
 
     cleanupP2P();
+    if (ytPlayer || ytVideoId) destroyYouTubePlayer();
     currentMode = 'p2p';
     isP2PHost = true;
     p2pHostId = myPeerId;
@@ -784,6 +1299,46 @@
     reactionLayer.appendChild(el);
     setTimeout(() => el.remove(), 1900);
   }
+
+  // Keep the YouTube player in step with the room (correct drift every 2s)
+  setInterval(() => {
+    if (currentMode !== 'youtube' || !ytReady || !ytPlayer) return;
+    let st = -1;
+    let pos = 0;
+    try {
+      st = Number(ytPlayer.getPlayerState?.() ?? -1);
+      pos = Number(ytPlayer.getCurrentTime?.() ?? 0);
+    } catch {
+      return;
+    }
+    const expected = getExpectedYtTime();
+    try {
+      if (ytTarget.playing) {
+        if (st === 1) {
+          if (Math.abs(pos - expected) > 2) ytPlayer.seekTo?.(expected, true);
+        } else if (st === 2 || st === 5) {
+          // Play was requested but the player is sitting paused/cued. Nudge it
+          // a couple of times; if the browser blocks autoplay, ask for a tap.
+          if (Date.now() - ytTarget.at > 1500) {
+            if (ytNudgeCount < 2) {
+              ytNudgeCount++;
+              ytPlayer.playVideo?.();
+            } else if (ytPlaying) {
+              ytPlaying = false;
+              updatePlayButton();
+              showToast('Tap ▶ Play to start the video');
+            }
+          }
+        }
+      } else if (st === 1) {
+        ytPlayer.pauseVideo?.();
+      } else if (st !== -1 && st !== 5 && Math.abs(pos - expected) > 2) {
+        ytPlayer.seekTo?.(expected, true);
+      }
+    } catch { /* ignore */ }
+  }, 1000);
+
+  setInterval(updateYtSeekUI, 500);
 
   connectWS();
 })();
