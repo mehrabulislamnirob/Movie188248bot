@@ -138,6 +138,49 @@ video {
   object-fit: contain;
 }
 
+/* Player fullscreen (YouTube + URL): keeps our synced controls visible */
+.player-wrap:fullscreen,
+.player-wrap:-webkit-full-screen,
+.player-wrap.pseudo-fs {
+  background: #000;
+  padding: 12px;
+  gap: 8px;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.player-wrap.pseudo-fs {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+}
+
+body.fs-lock {
+  overflow: hidden;
+}
+
+.player-wrap:fullscreen .video-container,
+.player-wrap:-webkit-full-screen .video-container,
+.player-wrap.pseudo-fs .video-container {
+  flex: 1 1 auto;
+  min-height: 0;
+  aspect-ratio: auto;
+  max-height: calc(100vh - 150px);
+  max-height: calc(100dvh - 150px);
+  border-radius: 0;
+  border: none;
+}
+
+.player-wrap:fullscreen .yt-seek-row,
+.player-wrap:fullscreen .controls-bar,
+.player-wrap.pseudo-fs .yt-seek-row,
+.player-wrap.pseudo-fs .controls-bar {
+  flex: 0 0 auto;
+}
+
 .yt-wrap {
   position: absolute;
   inset: 0;

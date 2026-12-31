@@ -16,6 +16,8 @@
   const btnPlayPause = document.getElementById('btnPlayPause');
   const btnBack10 = document.getElementById('btnBack10');
   const btnFwd10 = document.getElementById('btnFwd10');
+  const playerWrap = document.getElementById('playerWrap');
+  const btnFullscreen = document.getElementById('btnFullscreen');
   const syncToast = document.getElementById('syncToast');
   const reactionLayer = document.getElementById('reactionLayer');
 
@@ -765,6 +767,72 @@
 
   btnBack10.addEventListener('click', () => seekDelta(-10));
   btnFwd10.addEventListener('click', () => seekDelta(10));
+
+  // Fullscreen (YouTube's own controls are disabled for sync, so this is the
+  // only fullscreen button in YouTube mode; it also works in URL/P2P modes).
+  function nativeFullscreenEl() {
+    return document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement || null;
+  }
+
+  function updateFullscreenButton() {
+    const active = Boolean(nativeFullscreenEl() || playerWrap.classList.contains('pseudo-fs'));
+    btnFullscreen.textContent = active ? '✕ Exit Full' : '⛶ Fullscreen';
+  }
+
+  function enablePseudoFullscreen() {
+    // Fallback for phones/webviews without Element.requestFullscreen
+    // (e.g. iPhone Safari): fill the whole Mini App viewport with CSS.
+    playerWrap.classList.add('pseudo-fs');
+    document.body.classList.add('fs-lock');
+    updateFullscreenButton();
+  }
+
+  function exitPseudoFullscreen() {
+    playerWrap.classList.remove('pseudo-fs');
+    document.body.classList.remove('fs-lock');
+    updateFullscreenButton();
+  }
+
+  function exitFullscreen() {
+    if (playerWrap.classList.contains('pseudo-fs')) {
+      exitPseudoFullscreen();
+      return;
+    }
+    const fn = document.exitFullscreen || document.webkitExitFullscreen || document.msExitFullscreen;
+    if (fn) {
+      try {
+        const r = fn.call(document);
+        if (r && typeof r.catch === 'function') r.catch(() => {});
+      } catch { /* ignore */ }
+    }
+    updateFullscreenButton();
+  }
+
+  function toggleFullscreen() {
+    if (nativeFullscreenEl() || playerWrap.classList.contains('pseudo-fs')) {
+      exitFullscreen();
+      return;
+    }
+    const request = playerWrap.requestFullscreen || playerWrap.webkitRequestFullscreen || playerWrap.msRequestFullscreen;
+    if (!request) {
+      enablePseudoFullscreen();
+      return;
+    }
+    try {
+      const r = request.call(playerWrap);
+      if (r && typeof r.then === 'function') {
+        r.then(updateFullscreenButton).catch(enablePseudoFullscreen);
+      } else {
+        updateFullscreenButton();
+      }
+    } catch {
+      enablePseudoFullscreen();
+    }
+  }
+
+  btnFullscreen.addEventListener('click', toggleFullscreen);
+  document.addEventListener('fullscreenchange', updateFullscreenButton);
+  document.addEventListener('webkitfullscreenchange', updateFullscreenButton);
 
   // Shared YouTube timeline scrubber (works from either phone)
   ytSeekRange.addEventListener('input', () => {
