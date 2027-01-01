@@ -37,43 +37,46 @@
           <div class="empty-title">No video loaded yet</div>
           <div class="empty-sub">Paste a link, upload to cloud, or stream P2P from your device below.</div>
         </div>
+        <div id="fsTapZone" class="fs-tap-zone"></div>
         <div id="reactionLayer" class="reaction-layer"></div>
       </div>
 
-      <div id="ytSeekRow" class="yt-seek-row hidden">
-        <span id="ytCurTime">0:00</span>
-        <input id="ytSeekRange" type="range" min="0" max="0" step="0.1" value="0" />
-        <span id="ytDurTime">0:00</span>
-      </div>
-
-      <div class="controls-bar">
-        <button id="btnPlayPause" class="btn-primary">▶ Play</button>
-        <button id="btnBack10" class="btn-secondary">↺ 10s</button>
-        <button id="btnFwd10" class="btn-secondary">10s ↻</button>
-        <button id="btnFullscreen" class="btn-secondary" title="Fullscreen">⛶ Fullscreen</button>
-        <button id="btnVoiceToggle" class="btn-secondary">🎙️ Voice Off</button>
-        <button id="btnMicMute" class="btn-secondary hidden">🔇 Mute</button>
-        <div class="reactions">
-          <button class="react-btn" data-emoji="❤️">❤️</button>
-          <button class="react-btn" data-emoji="😂">😂</button>
-          <button class="react-btn" data-emoji="😮">😮</button>
-          <button class="react-btn" data-emoji="🔥">🔥</button>
+      <div id="playerOverlay" class="player-overlay">
+        <div id="ytSeekRow" class="yt-seek-row hidden">
+          <span id="ytCurTime">0:00</span>
+          <input id="ytSeekRange" type="range" min="0" max="0" step="0.1" value="0" />
+          <span id="ytDurTime">0:00</span>
         </div>
-      </div>
 
-      <div id="voiceVolumeBar" class="voice-bar hidden">
-        <label class="vol-item">
-          <span>🎬 Movie</span>
-          <input id="movieVolume" type="range" min="0" max="1" step="0.05" value="1" />
-        </label>
-        <label class="vol-item">
-          <span>🎙️ Voice</span>
-          <input id="voiceVolume" type="range" min="0" max="1" step="0.05" value="1" />
-        </label>
+        <div class="controls-bar">
+          <button id="btnPlayPause" class="btn-primary">▶ Play</button>
+          <button id="btnBack10" class="btn-secondary">↺ 10s</button>
+          <button id="btnFwd10" class="btn-secondary">10s ↻</button>
+          <button id="btnFullscreen" class="btn-secondary" title="Fullscreen">⛶ Fullscreen</button>
+          <button id="btnVoiceToggle" class="btn-secondary">🎙️ Voice Off</button>
+          <button id="btnMicMute" class="btn-secondary hidden">🔇 Mute</button>
+          <div class="reactions">
+            <button class="react-btn" data-emoji="❤️">❤️</button>
+            <button class="react-btn" data-emoji="😂">😂</button>
+            <button class="react-btn" data-emoji="😮">😮</button>
+            <button class="react-btn" data-emoji="🔥">🔥</button>
+          </div>
+        </div>
+
+        <div id="voiceVolumeBar" class="voice-bar hidden">
+          <label class="vol-item">
+            <span>🎬 Movie</span>
+            <input id="movieVolume" type="range" min="0" max="1" step="0.05" value="1" />
+          </label>
+          <label class="vol-item">
+            <span>🎙️ Voice</span>
+            <input id="voiceVolume" type="range" min="0" max="1" step="0.05" value="1" />
+          </label>
+        </div>
+
+        <div id="syncToast" class="sync-toast">Ready</div>
       </div>
       <audio id="voiceAudio" autoplay playsinline class="hidden"></audio>
-
-      <div id="syncToast" class="sync-toast">Ready</div>
     </main>
 
     <section class="mode-tabs">

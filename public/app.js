@@ -18,6 +18,8 @@
   const btnFwd10 = document.getElementById('btnFwd10');
   const playerWrap = document.getElementById('playerWrap');
   const btnFullscreen = document.getElementById('btnFullscreen');
+  const playerOverlay = document.getElementById('playerOverlay');
+  const fsTapZone = document.getElementById('fsTapZone');
   const syncToast = document.getElementById('syncToast');
   const reactionLayer = document.getElementById('reactionLayer');
 
@@ -367,6 +369,7 @@
               updatePlayButton();
               showYtError(ytEmbedErrorText(ev?.data));
               ytSeekRow.classList.add('hidden');
+              showFsUi(false);
               try { player?.pauseVideo?.(); } catch { /* ignore */ }
             },
           },
@@ -436,6 +439,7 @@
     panelUrl.classList.toggle('active', mode === 'url');
     panelYoutube.classList.toggle('active', mode === 'youtube');
     panelP2p.classList.toggle('active', mode === 'p2p');
+    refreshFsModeClass();
   }
 
   tabBtns.forEach((btn) => {
@@ -770,69 +774,196 @@
 
   // Fullscreen (YouTube's own controls are disabled for sync, so this is the
   // only fullscreen button in YouTube mode; it also works in URL/P2P modes).
+  let fsUiTimer = null;
+  let fsTapTimer = null;
+  let fsLastTap = 0;
+  let nativeFsActive = false;
+  let tgFsRequested = false;
+
   function nativeFullscreenEl() {
     return document.fullscreenElement || document.webkitFullscreenElement || document.msFullscreenElement || null;
   }
 
+  function isFsActive() {
+    return playerWrap.classList.contains('fs-active');
+  }
+
+  function clearFsUiTimer() {
+    if (fsUiTimer) {
+      clearTimeout(fsUiTimer);
+      fsUiTimer = null;
+    }
+  }
+
+  function refreshFsModeClass() {
+    const active = isFsActive();
+    const yt = active && currentMode === 'youtube';
+    playerWrap.classList.toggle('fs-yt', yt);
+    if (active && !yt) {
+      clearFsUiTimer();
+      playerWrap.classList.remove('ui-hidden');
+    }
+  }
+
   function updateFullscreenButton() {
-    const active = Boolean(nativeFullscreenEl() || playerWrap.classList.contains('pseudo-fs'));
-    btnFullscreen.textContent = active ? '✕ Exit Full' : '⛶ Fullscreen';
+    btnFullscreen.textContent = isFsActive() ? '✕ Exit Full' : '⛶ Fullscreen';
   }
 
-  function enablePseudoFullscreen() {
-    // Fallback for phones/webviews without Element.requestFullscreen
-    // (e.g. iPhone Safari): fill the whole Mini App viewport with CSS.
-    playerWrap.classList.add('pseudo-fs');
+  function showFsUi(autoHide = true) {
+    if (!isFsActive()) return;
+    playerWrap.classList.remove('ui-hidden');
+    clearFsUiTimer();
+    if (autoHide && playerWrap.classList.contains('fs-yt')) {
+      fsUiTimer = setTimeout(() => {
+        fsUiTimer = null;
+        if (isFsActive() && playerWrap.classList.contains('fs-yt')) {
+          playerWrap.classList.add('ui-hidden');
+        }
+      }, 3500);
+    }
+  }
+
+  function toggleFsUi() {
+    if (!playerWrap.classList.contains('fs-yt')) return;
+    if (playerWrap.classList.contains('ui-hidden')) showFsUi(true);
+    else {
+      playerWrap.classList.add('ui-hidden');
+      clearFsUiTimer();
+    }
+  }
+
+  function enterFullscreen() {
+    playerWrap.classList.add('fs-active');
     document.body.classList.add('fs-lock');
-    updateFullscreenButton();
-  }
+    refreshFsModeClass();
 
-  function exitPseudoFullscreen() {
-    playerWrap.classList.remove('pseudo-fs');
-    document.body.classList.remove('fs-lock');
+    // 1) Telegram fullscreen: hides the Mini App header + phone status bar so
+    //    the video really is edge-to-edge like the YouTube app.
+    if (tg?.requestFullscreen && !tg.isFullscreen) {
+      try {
+        const r = tg.requestFullscreen();
+        if (r && typeof r.then === 'function') r.catch(() => {});
+        tgFsRequested = true;
+      } catch { /* ignore */ }
+    }
+
+    // 2) Native element fullscreen where the webview allows it. If it rejects
+    //    or doesn't exist (iPhone Safari), the CSS fs-active shell still fills
+    //    the whole Mini App viewport.
+    const request = playerWrap.requestFullscreen || playerWrap.webkitRequestFullscreen || playerWrap.msRequestFullscreen;
+    if (request) {
+      try {
+        const r = request.call(playerWrap);
+        if (r && typeof r.then === 'function') {
+          r.then(() => {
+            nativeFsActive = true;
+            updateFullscreenButton();
+          }).catch(() => {});
+        } else {
+          nativeFsActive = Boolean(nativeFullscreenEl());
+        }
+      } catch { /* ignore */ }
+    }
+    showFsUi(true);
     updateFullscreenButton();
   }
 
   function exitFullscreen() {
-    if (playerWrap.classList.contains('pseudo-fs')) {
-      exitPseudoFullscreen();
-      return;
+    if (!isFsActive()) return;
+    clearFsUiTimer();
+    if (fsTapTimer) {
+      clearTimeout(fsTapTimer);
+      fsTapTimer = null;
+      fsLastTap = 0;
     }
-    const fn = document.exitFullscreen || document.webkitExitFullscreen || document.msExitFullscreen;
-    if (fn) {
+    playerWrap.classList.remove('fs-active', 'fs-yt', 'ui-hidden');
+    document.body.classList.remove('fs-lock');
+
+    if (nativeFsActive || nativeFullscreenEl()) {
+      const fn = document.exitFullscreen || document.webkitExitFullscreen || document.msExitFullscreen;
+      if (fn) {
+        try {
+          const r = fn.call(document);
+          if (r && typeof r.catch === 'function') r.catch(() => {});
+        } catch { /* ignore */ }
+      }
+    }
+    nativeFsActive = false;
+
+    if (tgFsRequested && tg?.exitFullscreen) {
       try {
-        const r = fn.call(document);
+        const r = tg.exitFullscreen();
         if (r && typeof r.catch === 'function') r.catch(() => {});
       } catch { /* ignore */ }
     }
+    tgFsRequested = false;
     updateFullscreenButton();
   }
 
   function toggleFullscreen() {
-    if (nativeFullscreenEl() || playerWrap.classList.contains('pseudo-fs')) {
+    if (isFsActive()) exitFullscreen();
+    else enterFullscreen();
+  }
+
+  function onNativeFullscreenChange() {
+    // If native fullscreen was active and the user backed out with the system
+    // button/gesture, tear down the rest (Telegram fullscreen + CSS classes).
+    if (nativeFsActive && !nativeFullscreenEl()) {
       exitFullscreen();
       return;
     }
-    const request = playerWrap.requestFullscreen || playerWrap.webkitRequestFullscreen || playerWrap.msRequestFullscreen;
-    if (!request) {
-      enablePseudoFullscreen();
-      return;
-    }
-    try {
-      const r = request.call(playerWrap);
-      if (r && typeof r.then === 'function') {
-        r.then(updateFullscreenButton).catch(enablePseudoFullscreen);
-      } else {
-        updateFullscreenButton();
-      }
-    } catch {
-      enablePseudoFullscreen();
-    }
+    updateFullscreenButton();
   }
 
   btnFullscreen.addEventListener('click', toggleFullscreen);
-  document.addEventListener('fullscreenchange', updateFullscreenButton);
-  document.addEventListener('webkitfullscreenchange', updateFullscreenButton);
+  document.addEventListener('fullscreenchange', onNativeFullscreenChange);
+  document.addEventListener('webkitfullscreenchange', onNativeFullscreenChange);
+
+  if (tg?.onEvent) {
+    try {
+      tg.onEvent('fullscreenChanged', () => {
+        if (!tg.isFullscreen && isFsActive()) {
+          // User left Telegram fullscreen (back button) while our CSS shell is up.
+          exitFullscreen();
+        }
+      });
+    } catch { /* older Telegram clients */ }
+  }
+
+  // In YouTube fullscreen the video fills the screen and our controls float on
+  // top. Tap once to hide/show them, double-tap left/right to seek -10s/+10s.
+  fsTapZone.addEventListener('click', (ev) => {
+    if (!playerWrap.classList.contains('fs-yt')) return;
+    const now = Date.now();
+    if (now - fsLastTap < 320) {
+      if (fsTapTimer) {
+        clearTimeout(fsTapTimer);
+        fsTapTimer = null;
+      }
+      fsLastTap = 0;
+      const rect = fsTapZone.getBoundingClientRect();
+      const left = ev.clientX < rect.left + rect.width / 2;
+      seekDelta(left ? -10 : 10);
+      showFsUi(true);
+      return;
+    }
+    fsLastTap = now;
+    fsTapTimer = setTimeout(() => {
+      fsTapTimer = null;
+      fsLastTap = 0;
+      toggleFsUi();
+    }, 280);
+  });
+
+  playerOverlay.addEventListener('click', () => {
+    if (isFsActive()) showFsUi(true);
+  });
+  playerOverlay.addEventListener('input', () => {
+    if (isFsActive()) showFsUi(true);
+  });
+  playerOverlay.addEventListener('change', () => {
+    if (isFsActive()) showFsUi(true);
+  });
 
   // Shared YouTube timeline scrubber (works from either phone)
   ytSeekRange.addEventListener('input', () => {
